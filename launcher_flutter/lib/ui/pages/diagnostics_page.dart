@@ -10,9 +10,21 @@ import 'package:path/path.dart' as p;
 
 import '../../app/launcher_controller.dart';
 import '../../app/launcher_theme.dart';
+import '../../data/api/launcher_api.dart' show LauncherRuntimeSnapshot;
 import '../../data/launcher_log.dart';
 import '../../ui/tokens/launcher_tokens.dart';
 import '../../ui/widgets/launcher_widgets.dart';
+import '../bridge_status.dart';
+
+// 离线只检查唯一主窗。在线必须由桥接确认进程，不能把过期 PID 当作绑定。
+({int pid, String account})? uiaCheckTarget(LauncherRuntimeSnapshot status) {
+  if (!status.bridgeOnline) return (pid: 0, account: '');
+  final pid = status.bridgeWechatPid;
+  if (status.bridgeAccountOk != true || pid <= 0 || pid >= 0x100000000) {
+    return null;
+  }
+  return (pid: pid, account: status.verifiedWechatAccount);
+}
 
 class DiagnosticsPage extends StatefulWidget {
   const DiagnosticsPage({super.key, required this.controller});
@@ -218,11 +230,27 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
       );
       return;
     }
+    final target = uiaCheckTarget(c.snapshot);
+    if (target == null) {
+      await showAppDialog(
+        context,
+        title: '等待确认微信窗口',
+        body: '请打开所选账号的微信聊天列表，在「微信桥接」确认账号后重试。自检不会改查其他窗口。',
+        confirm: '知道了',
+      );
+      return;
+    }
     await _runAndShow(
       title: 'UIA 自检',
       executable: python,
-      args: <String>[script],
-      timeout: const Duration(seconds: 60),
+      args: <String>[
+        '-s',
+        '-B',
+        script,
+        if (target.pid > 0) ...['--wechat-pid', '${target.pid}'],
+      ],
+      timeout: const Duration(seconds: 20),
+      stillCurrent: () => uiaCheckTarget(c.snapshot) == target,
     );
   }
 
@@ -231,6 +259,7 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
     required String executable,
     required List<String> args,
     Duration timeout = const Duration(minutes: 5),
+    bool Function()? stillCurrent,
   }) async {
     if (_busy) return false;
     setState(() => _busy = true);
@@ -246,9 +275,19 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
           'PYTHONIOENCODING': 'utf-8',
           'PYTHONUTF8': '1',
           'PYTHONUNBUFFERED': '1',
+          if (executable == c.platform.bridgeRuntime) 'PYTHONNOUSERSITE': '1',
         },
       ).timeout(timeout);
       final output = '${result.stdout}${result.stderr}'.trim();
+      if (mounted && stillCurrent != null && !stillCurrent()) {
+        await showAppDialog(
+          context,
+          title: '微信连接已变化',
+          body: '本次检查结果已失效。请确认当前账号后重新自检。',
+          confirm: '知道了',
+        );
+        return false;
+      }
       if (!mounted) return false;
       await showAppDialog(
         context,
@@ -283,6 +322,17 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _retryLoopback() async {
+    final ok = await showAppDialog(
+      context,
+      title: '本次改用本机端口？',
+      body:
+          'Windows 未能建立专用管道。本次启动将监听 127.0.0.1 的随机端口。同机其他程序也可能访问本机接口，请只在可信的电脑上使用。下次启动仍优先使用管道。',
+      confirm: '仅本次重试',
+    );
+    if (ok && mounted) await c.retryWithLoopback();
   }
 
   Future<void> _backupMemory() async {
@@ -485,6 +535,21 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
 
   @override
   Widget build(BuildContext context) {
+    final scope = ThemeFeatureScope.of(context);
+    final section = scope?.section;
+    scope?.bind({
+      'clear': ThemeFeatureAction('清空日志视图', _clearLogView),
+      'copy': ThemeFeatureAction('复制可见日志', _copyLogView),
+      'backup': ThemeFeatureAction('备份记忆', _busy ? null : _backupMemory),
+      'restore': ThemeFeatureAction('恢复记忆', _busy ? null : _restoreMemory),
+      'reset': ThemeFeatureAction('重置全部数据', _busy ? null : _factoryReset),
+      'loopback': ThemeFeatureAction(
+          '本次改用本机端口重试', _busy || !c.canRetryLoopback ? null : _retryLoopback),
+      'refresh': ThemeFeatureAction('检查运行环境', _busy ? null : _recheck),
+      'uia': ThemeFeatureAction('UIA 自检', _busy ? null : _showUiaCheck),
+      'export': ThemeFeatureAction('导出日志', _busy ? null : _exportLogs),
+      'data': ThemeFeatureAction('打开数据目录', c.openDataDirectory),
+    });
     final colors = LauncherTheme.of(context).colors;
     return PageScroll(
       child: Column(
@@ -496,25 +561,16 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
               RefreshButton(onPressed: _busy ? null : _recheck),
               if (c.canRetryLoopback)
                 LauncherButton('本机端口重试',
-                    onPressed: _busy
-                        ? null
-                        : () async {
-                            final ok = await showAppDialog(
-                              context,
-                              title: '本次改用本机端口？',
-                              body:
-                                  'Windows 未能建立专用管道。本次启动将监听 127.0.0.1 的随机端口。同机其他程序也可能访问本机接口，请只在可信的电脑上使用。下次启动仍优先使用管道。',
-                              confirm: '仅本次重试',
-                            );
-                            if (ok && mounted) await c.retryWithLoopback();
-                          }),
+                    onPressed: _busy ? null : _retryLoopback),
               LauncherButton(
                 'UIA 自检',
+                themeAction: 'uia',
                 icon: Icons.accessibility_new,
                 onPressed: _busy ? null : _showUiaCheck,
               ),
               LauncherButton(
                 '数据目录',
+                themeAction: 'data',
                 icon: Icons.folder_open_outlined,
                 onPressed: c.openDataDirectory,
               ),
@@ -529,66 +585,78 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
               ),
             ],
           ),
+          if (c.platform.isWindows && c.snapshot.bridgeLowIntegrity) ...[
+            const SizedBox(height: 12),
+            Small(BridgeStatusDisplay.lowIntegrityHelp, color: colors.warn),
+          ],
           if (_integrity.containsValue('low')) ...[
             const SizedBox(height: 12),
             const Small(
                 '检测到低完整性进程，可能无法保存记忆或设置。请退出鲸鲸，检查启动器文件和安装目录的完整性标签，再从可信目录正常启动。'),
           ],
           const SizedBox(height: 12),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final checks = _checks(colors);
-              final logs = _logCard(colors);
-              final compactDesktop = MediaQuery.sizeOf(context).width >= 1200 &&
-                  MediaQuery.sizeOf(context).height >= 900;
-              if (constraints.maxWidth < 760) {
-                return Column(
+          if (section == 'checks') _checks(colors),
+          if (section == 'logs') SizedBox(height: 380, child: _logCard(colors)),
+          if (section == null) ...<Widget>[
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final checks = _checks(colors);
+                final logs = _logCard(colors);
+                final compactDesktop =
+                    MediaQuery.sizeOf(context).width >= 1200 &&
+                        MediaQuery.sizeOf(context).height >= 900;
+                if (constraints.maxWidth < 760) {
+                  return Column(
+                    children: <Widget>[
+                      checks,
+                      const SizedBox(height: 12),
+                      SizedBox(height: compactDesktop ? 370 : 480, child: logs),
+                    ],
+                  );
+                }
+                // 状态行数和换行会随心跳变化。由自检卡撑开高度，日志列表跟随。
+                return Stack(
                   children: <Widget>[
-                    checks,
-                    const SizedBox(height: 12),
-                    SizedBox(height: compactDesktop ? 370 : 480, child: logs),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                          minHeight: compactDesktop ? 370 : 480),
+                      child: SizedBox(width: 330, child: checks),
+                    ),
+                    Positioned.fill(left: 342, child: logs),
                   ],
                 );
-              }
-              return SizedBox(
-                height: compactDesktop ? 370 : 480,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+              },
+            ),
+          ],
+          if (section == null) const SizedBox(height: 12),
+          if (section == null || section == 'environment') ...<Widget>[
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final paths = _pathsCard(colors);
+                final runtime = _runtimeCard(colors);
+                if (constraints.maxWidth < 680) {
+                  return Column(
+                    children: <Widget>[
+                      paths,
+                      const SizedBox(height: 12),
+                      runtime,
+                    ],
+                  );
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    SizedBox(width: 330, child: checks),
+                    Expanded(child: paths),
                     const SizedBox(width: 12),
-                    Expanded(child: logs),
-                  ],
-                ),
-              );
-            },
-          ),
-          const SizedBox(height: 12),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final paths = _pathsCard(colors);
-              final runtime = _runtimeCard(colors);
-              if (constraints.maxWidth < 680) {
-                return Column(
-                  children: <Widget>[
-                    paths,
-                    const SizedBox(height: 12),
-                    runtime,
+                    Expanded(child: runtime),
                   ],
                 );
-              }
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Expanded(child: paths),
-                  const SizedBox(width: 12),
-                  Expanded(child: runtime),
-                ],
-              );
-            },
-          ),
-          const SizedBox(height: 12),
-          _maintenanceCard(colors),
+              },
+            ),
+          ],
+          if (section == null) const SizedBox(height: 12),
+          if (section == null || section == 'maintenance')
+            _maintenanceCard(colors),
         ],
       ),
     );
@@ -610,13 +678,13 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
             detail: snap.nodeUp ? _kernelDetail : '点顶栏启动',
           ),
           _CheckRow(
-            ok: snap.bridgeOnline,
+            ok: !c.platform.bridgeSupported || !snap.nodeReady
+                ? null
+                : snap.bridgeOnline,
             title: '桥接在线',
-            detail: snap.bridgeOnline
-                ? '心跳 ${snap.bridgeLastSeenSeconds < 0 ? '—' : '${snap.bridgeLastSeenSeconds} 秒前'}'
-                : c.platform.bridgeSupported
-                    ? '还没有桥接心跳'
-                    : '当前平台暂不支持成熟桥接',
+            detail: c.platform.bridgeSupported
+                ? snap.heartbeatDetail
+                : '当前平台暂不支持成熟桥接',
           ),
           _CheckRow(
             ok: nodeRuntime,
@@ -628,11 +696,42 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
             title: '内核文件',
             detail: 'server.js',
           ),
-          _CheckRow(
-            ok: snap.bridgeUia,
-            title: 'UIA 可用',
-            detail: snap.bridgeUia ? '能读取微信窗口树' : '等待桥接报告',
-          ),
+          if (c.platform.bridgeSupported) ...[
+            _CheckRow(
+              ok: snap.bridgeListenerState,
+              title: '消息监听',
+              detail: !snap.bridgeOnline
+                  ? '等待桥接上线'
+                  : snap.bridgeListenerState == false
+                      ? '监听已停止，若未恢复请重启桥接'
+                      : snap.listenerLabel,
+            ),
+            _CheckRow(
+              ok: snap.bridgeAccountOk,
+              title: '微信账号',
+              detail: !snap.bridgeOnline
+                  ? '等待桥接上线'
+                  : switch (snap.bridgeAccountOk) {
+                      true => '账号已确认',
+                      false when !snap.bridgeLowIntegrity => '请打开所选账号的主窗口',
+                      false => '账号待确认',
+                      null => '等待账号确认',
+                    },
+            ),
+            _CheckRow(
+              ok: snap.automationReady,
+              title: '窗口自动化',
+              detail: snap.automationDetail(windows: c.platform.isWindows),
+            ),
+            if (c.platform.isWindows && snap.bridgeOnline &&
+                (snap.bridgeIntegrity != 'unknown' ||
+                    snap.wechatIntegrity != 'unknown'))
+              _CheckRow(
+                ok: snap.bridgeUiaState == 'permission_mismatch' ? false : null,
+                title: '进程完整性级别',
+                detail: snap.integrityDetail,
+              ),
+          ],
           _CheckRow(
             ok: !snap.nodeReady
                 ? null
@@ -657,6 +756,14 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
       ),
     );
   }
+
+  void _clearLogView() {
+    c.clearLogs();
+    setState(() {});
+  }
+
+  Future<void> _copyLogView() =>
+      Clipboard.setData(ClipboardData(text: _filteredLogs().join('\n')));
 
   Widget _logCard(LauncherColors colors) {
     final rows = _filteredLogs();
@@ -710,17 +817,12 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
                 LauncherButton(
                   '清屏',
                   kind: LauncherButtonKind.top,
-                  onPressed: () {
-                    c.clearLogs();
-                    setState(() {});
-                  },
+                  onPressed: _clearLogView,
                 ),
                 LauncherButton(
                   '复制',
                   kind: LauncherButtonKind.top,
-                  onPressed: () => Clipboard.setData(
-                    ClipboardData(text: rows.join('\n')),
-                  ),
+                  onPressed: _copyLogView,
                 ),
               ],
             ),
